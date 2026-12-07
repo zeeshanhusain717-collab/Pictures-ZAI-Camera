@@ -1,126 +1,1131 @@
 package com.zai.camera
 
 import android.Manifest
-import android.content.ContentValues
 import android.content.Context
-import android.content.Intent
 import android.content.pm.PackageManager
-import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
-import android.media.MediaMetadataRetriever
-import android.net.Uri
-import android.os.Build
+import android.hardware.Sensor
+import android.hardware.SensorEvent
+import android.hardware.SensorEventListener
+import android.hardware.SensorManager
+import android.opengl.GLES20
+import android.opengl.GLSurfaceView
+import android.opengl.Matrix
 import android.os.Bundle
-import android.os.Environment
-import android.provider.MediaStore
 import android.view.Gravity
+import android.view.MotionEvent
 import android.view.View
-import android.widget.*
+import android.widget.Button
+import android.widget.FrameLayout
+import android.widget.LinearLayout
+import android.widget.ProgressBar
+import android.widget.TextView
+import android.widget.Toast
+import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
-import androidx.camera.core.*
+import androidx.camera.core.CameraSelector
+import androidx.camera.core.ImageAnalysis
+import androidx.camera.core.ImageProxy
+import androidx.camera.core.Preview
 import androidx.camera.lifecycle.ProcessCameraProvider
-import androidx.camera.video.*
 import androidx.camera.view.PreviewView
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
-import java.io.ByteArrayOutputStream
+import java.io.BufferedInputStream
+import java.io.BufferedOutputStream
+import java.io.DataInputStream
+import java.io.DataOutputStream
 import java.io.File
+import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.nio.FloatBuffer
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
+import javax.microedition.khronos.egl.EGLConfig
+import javax.microedition.khronos.opengles.GL10
+import kotlin.math.PI
 import kotlin.math.abs
+import kotlin.math.atan2
 import kotlin.math.cos
+import kotlin.math.max
 import kotlin.math.sin
+import kotlin.math.sqrt
+import kotlin.math.tan
 
+// ============================================================
+//  सेटिंग्स (सभी मान यहीं से आते हैं)
+// ============================================================
+object Cfg {
+    const val W = 160                     // विश्लेषण की चौड़ाई
+    const val H = 120                     // विश्लेषण की ऊँचाई
+    const val FOV_H_DEG = 66.0            // बैक कैमरे का अनुमानित हॉरिज़ॉन्टल FOV
+    const val ORBIT_RADIUS = 0.35         // कैमरा और object के बीच दूरी (स्केल इकाई, असली cm नहीं)
+    const val PATCH = 3                   // 7x7 NCC पैच
+    const val NCC_MIN = 0.85              // इससे कम समानता वाला मैच रद्द
+    const val MAX_RAY_GAP = 0.02          // दो rays के बीच अधिकतम दूरी
+    const val STEP = 4                    // सैंपल ग्रिड का कदम (पिक्सल)
+    const val X_MIN = 30                  // लॉक बॉक्स का बायाँ किनारा
+    const val X_MAX = 130                 // लॉक बॉक्स का दायाँ किनारा
+    const val Y_MIN = 20
+    const val Y_MAX = 100
+    const val GW = (X_MAX - X_MIN) / STEP + 1
+    const val GH = (Y_MAX - Y_MIN) / STEP + 1
+    const val MESH_MAX_EDGE = 0.05        // इससे लंबी धार = depth break, त्रिकोण नहीं
+    const val MAX_FRAMES = 150            // अधिकतम keyframes
+    const val MAX_PAIRS = 40              // अधिकतम फ़्रेम-जोड़े
+    const val MAX_VERTS = 80_000
+    const val MAX_TRIS = 160_000
+    val MIN_KEEP_RAD = Math.toRadians(3.0)  // 3° घूमने पर नया फ़्रेम
+    val FALLBACK_STEP_RAD = Math.toRadians(4.0) // सेंसर न होने पर अनुमानित कदम
+    val MIN_PAIR_RAD = Math.toRadians(6.0)
+    val MAX_PAIR_RAD = Math.toRadians(45.0)
+}
+
+// एक keyframe: चमक (मैचिंग के लिए), RGB (रंग के लिए), और फ़ोन की दिशा
+class Keyframe(val gray: ByteArray, val rgb: ByteArray, val heading: Double)
+
+// ============================================================
+//  YUV -> छोटी, सीधी (upright) इमेज
+// ============================================================
+object Sampler {
+    fun sample(image: ImageProxy): Pair<ByteArray, ByteArray> {
+        val w = Cfg.W
+        val h = Cfg.H
+        val yP = image.planes[0]
+        val uP = image.planes[1]
+        val vP = image.planes[2]
+        val yBuf = yP.buffer
+        val uBuf = uP.buffer
+        val vBuf = vP.buffer
+
+        val sw = image.width
+        val sh = image.height
+        val rot = image.imageInfo.rotationDegrees
+        val swap = rot == 90 || rot == 270
+        val uw = if (swap) sh else sw
+        val uh = if (swap) sw else sh
+
+        val gray = ByteArray(w * h)
+        val rgb = ByteArray(w * h * 3)
+
+        for (ty in 0 until h) {
+            val v = ty * uh / h
+            for (tx in 0 until w) {
+                val u = tx * uw / w
+                val sx: Int
+                val sy: Int
+                when (rot) {
+                    90 -> { sx = v; sy = sh - 1 - u }
+                    180 -> { sx = sw - 1 - u; sy = sh - 1 - v }
+                    270 -> { sx = sw - 1 - v; sy = u }
+                    else -> { sx = u; sy = v }
+                }
+
+                val yv = pixel(yBuf, sy * yP.rowStride + sx, 0)
+                val ci = (sy shr 1) * uP.rowStride + (sx shr 1) * uP.pixelStride
+                val cj = (sy shr 1) * vP.rowStride + (sx shr 1) * vP.pixelStride
+                val cb = pixel(uBuf, ci, 128) - 128
+                val cr = pixel(vBuf, cj, 128) - 128
+
+                // BT.601 full-range, पूर्णांक गणित
+                val r = (yv + ((1436 * cr) shr 10)).coerceIn(0, 255)
+                val g = (yv - ((352 * cb + 731 * cr) shr 10)).coerceIn(0, 255)
+                val b = (yv + ((1814 * cb) shr 10)).coerceIn(0, 255)
+
+                val idx = ty * w + tx
+                gray[idx] = yv.toByte()
+                rgb[idx * 3] = r.toByte()
+                rgb[idx * 3 + 1] = g.toByte()
+                rgb[idx * 3 + 2] = b.toByte()
+            }
+        }
+        return Pair(gray, rgb)
+    }
+
+    private fun pixel(buf: ByteBuffer, idx: Int, def: Int): Int =
+        if (idx >= 0 && idx < buf.limit()) buf.get(idx).toInt() and 0xFF else def
+}
+
+// ============================================================
+//  Keyframe जमा करने वाला (दिशा के आधार पर)
+// ============================================================
+class FrameCollector {
+    private val frames = ArrayList<Keyframe>()
+    private var counter = 0
+    private var lastHeading = 0.0
+    private var swept = 0.0
+
+    fun reset() {
+        synchronized(frames) {
+            frames.clear()
+            counter = 0
+            lastHeading = 0.0
+            swept = 0.0
+        }
+    }
+
+    fun size(): Int = synchronized(frames) { frames.size }
+
+    fun sweptDeg(): Double = synchronized(frames) { swept }
+
+    fun offer(image: ImageProxy, headingRad: Double?) {
+        synchronized(frames) {
+            if (frames.size >= Cfg.MAX_FRAMES) return
+            counter++
+
+            val heading: Double
+            if (headingRad != null) {
+                if (frames.isNotEmpty() &&
+                    abs(Geo.wrapAngle(headingRad - lastHeading)) < Cfg.MIN_KEEP_RAD
+                ) return
+                heading = headingRad
+            } else {
+                // सेंसर उपलब्ध नहीं: हर चौथे फ़्रेम पर अनुमानित कदम
+                if (counter % 4 != 1) return
+                heading = frames.size * Cfg.FALLBACK_STEP_RAD
+            }
+
+            if (frames.isNotEmpty()) {
+                swept += abs(Math.toDegrees(Geo.wrapAngle(heading - lastHeading)))
+            }
+            lastHeading = heading
+            val (gray, rgb) = Sampler.sample(image)
+            frames.add(Keyframe(gray, rgb, heading))
+        }
+    }
+
+    fun drain(): List<Keyframe> {
+        synchronized(frames) {
+            val copy = frames.toList()
+            frames.clear()
+            return copy
+        }
+    }
+}
+
+// ============================================================
+//  ज्यामिति: कैमरा पोज़, Fundamental Matrix, मैचिंग, ट्रायंगुलेशन
+// ============================================================
+object Geo {
+    private val FOCAL = (Cfg.W / 2.0) / tan(Math.toRadians(Cfg.FOV_H_DEG) / 2.0)
+    private val CX = Cfg.W / 2.0
+    private val CY = Cfg.H / 2.0
+    private val KINV: Array<DoubleArray> = arrayOf(
+        doubleArrayOf(1.0 / FOCAL, 0.0, -CX / FOCAL),
+        doubleArrayOf(0.0, 1.0 / FOCAL, -CY / FOCAL),
+        doubleArrayOf(0.0, 0.0, 1.0)
+    )
+    private val NB = arrayOf(
+        intArrayOf(-1, 0), intArrayOf(1, 0), intArrayOf(0, -1), intArrayOf(0, 1)
+    )
+
+    // ---------- वेक्टर और मैट्रिक्स ----------
+    fun add(a: DoubleArray, b: DoubleArray) = doubleArrayOf(a[0] + b[0], a[1] + b[1], a[2] + b[2])
+    fun sub(a: DoubleArray, b: DoubleArray) = doubleArrayOf(a[0] - b[0], a[1] - b[1], a[2] - b[2])
+    fun scale(a: DoubleArray, s: Double) = doubleArrayOf(a[0] * s, a[1] * s, a[2] * s)
+    fun dot(a: DoubleArray, b: DoubleArray) = a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+    fun cross(a: DoubleArray, b: DoubleArray) = doubleArrayOf(
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0]
+    )
+    fun norm(a: DoubleArray) = sqrt(dot(a, a))
+    fun unit(a: DoubleArray) = scale(a, 1.0 / max(norm(a), 1e-12))
+
+    fun mul(a: Array<DoubleArray>, b: Array<DoubleArray>): Array<DoubleArray> =
+        Array(3) { i -> DoubleArray(3) { j -> a[i][0] * b[0][j] + a[i][1] * b[1][j] + a[i][2] * b[2][j] } }
+
+    fun tr(a: Array<DoubleArray>): Array<DoubleArray> =
+        Array(3) { i -> DoubleArray(3) { j -> a[j][i] } }
+
+    fun mv(a: Array<DoubleArray>, v: DoubleArray) =
+        DoubleArray(3) { i -> a[i][0] * v[0] + a[i][1] * v[1] + a[i][2] * v[2] }
+
+    // [t]x: [t]x v = t × v
+    fun skew(t: DoubleArray): Array<DoubleArray> = arrayOf(
+        doubleArrayOf(0.0, -t[2], t[1]),
+        doubleArrayOf(t[2], 0.0, -t[0]),
+        doubleArrayOf(-t[1], t[0], 0.0)
+    )
+
+    fun wrapAngle(a: Double): Double {
+        var x = a
+        while (x > PI) x -= 2 * PI
+        while (x < -PI) x += 2 * PI
+        return x
+    }
+
+    // ---------- कैमरा पोज़ ----------
+    // World: X = पूर्व, Y = ऊपर, Z = -उत्तर (दाएँ हाथ का सिस्टम)
+    // कैमरा हमेशा केंद्र (0,0,0) की ओर देखता है
+    class Pose(val c: DoubleArray, val r: DoubleArray, val d: DoubleArray, val f: DoubleArray) {
+        val rot: Array<DoubleArray> get() = arrayOf(r, d, f) // world -> camera
+    }
+
+    fun poseOf(heading: Double): Pose {
+        val f = doubleArrayOf(sin(heading), 0.0, -cos(heading))
+        val c = scale(f, -Cfg.ORBIT_RADIUS)
+        val down0 = doubleArrayOf(0.0, -1.0, 0.0)
+        val d = unit(sub(down0, scale(f, dot(down0, f))))
+        val r = cross(d, f)
+        return Pose(c, r, d, f)
+    }
+
+    // X2 = R X1 + t,  E = [t]x R,  F = K^-T E K^-1,  x2^T F x1 = 0
+    fun fundamental(p1: Pose, p2: Pose): Array<DoubleArray> {
+        val r = mul(p2.rot, tr(p1.rot))
+        val t = mv(p2.rot, sub(p1.c, p2.c))
+        val e = mul(skew(t), r)
+        return mul(mul(tr(KINV), e), KINV)
+    }
+
+    // पिक्सल (u,v) की world में ray दिशा
+    fun ray(p: Pose, u: Double, v: Double): DoubleArray {
+        val x = (u - CX) / FOCAL
+        val y = (v - CY) / FOCAL
+        return unit(add(add(scale(p.r, x), scale(p.d, y)), p.f))
+    }
+
+    // दो rays का midpoint triangulation -> (3D बिंदु, ray gap)
+    fun triangulate(c1: DoubleArray, d1: DoubleArray, c2: DoubleArray, d2: DoubleArray): Pair<DoubleArray, Double>? {
+        val w0 = sub(c1, c2)
+        val a = dot(d1, d1)
+        val b = dot(d1, d2)
+        val c = dot(d2, d2)
+        val d = dot(d1, w0)
+        val e = dot(d2, w0)
+        val den = a * c - b * b
+        if (abs(den) < 1e-10) return null
+
+        val s = (b * e - c * d) / den
+        val t = (a * e - b * d) / den
+        if (s <= 0.0 || t <= 0.0) return null   // बिंदु दोनों कैमरों के सामने होना चाहिए
+
+        val p1 = add(c1, scale(d1, s))
+        val p2 = add(c2, scale(d2, t))
+        val gap = norm(sub(p1, p2))
+        if (gap > Cfg.MAX_RAY_GAP) return null
+        return Pair(scale(add(p1, p2), 0.5), gap)
+    }
+
+    // Z = f·B / (x1 − x2) का ढीला जाँच (rectified सूत्र)
+    fun plausibleDepth(p: DoubleArray, pa: Pose, baseline: Double, disparity: Double): Boolean {
+        val z = dot(sub(p, pa.c), pa.f)
+        if (z <= 0.0) return false
+        if (disparity < 1.0 || baseline <= 0.0) return true
+        val zRect = FOCAL * baseline / disparity
+        return z <= 3.0 * zRect && z >= zRect / 3.0
+    }
+
+    // ---------- मैचिंग ----------
+    class Hit(val x: Int, val y: Int, val score: Double)
+
+    private fun ncc(a: ByteArray, ax: Int, ay: Int, b: ByteArray, bx: Int, by: Int): Double {
+        val hw = Cfg.PATCH
+        val w = Cfg.W
+        var sa = 0.0
+        var sb = 0.0
+        var saa = 0.0
+        var sbb = 0.0
+        var sab = 0.0
+        for (dy in -hw..hw) {
+            val ra = (ay + dy) * w + ax
+            val rb = (by + dy) * w + bx
+            for (dx in -hw..hw) {
+                val va = (a[ra + dx].toInt() and 0xFF).toDouble()
+                val vb = (b[rb + dx].toInt() and 0xFF).toDouble()
+                sa += va
+                sb += vb
+                saa += va * va
+                sbb += vb * vb
+                sab += va * vb
+            }
+        }
+        val n = ((2 * hw + 1) * (2 * hw + 1)).toDouble()
+        val cov = sab - sa * sb / n
+        val va2 = saa - sa * sa / n
+        val vb2 = sbb - sb * sb / n
+        if (va2 < 1e-6 || vb2 < 1e-6) return -1.0   // सपाट पैच
+        return cov / sqrt(va2 * vb2)
+    }
+
+    // line a·x + b·y + c = 0 पर सबसे अच्छा मैच
+    private fun bestOnLine(src: ByteArray, sx: Int, sy: Int, dst: ByteArray, line: DoubleArray): Hit? {
+        val a = line[0]
+        val b = line[1]
+        val c = line[2]
+        if (max(abs(a), abs(b)) < 1e-12) return null
+
+        val w = Cfg.W
+        val h = Cfg.H
+        val hw = Cfg.PATCH
+        var best: Hit? = null
+
+        if (abs(b) >= abs(a)) {
+            for (x in hw until w - hw) {
+                val y = Math.round(-(a * x + c) / b).toInt()
+                if (y < hw || y >= h - hw) continue
+                val s = ncc(src, sx, sy, dst, x, y)
+                val cur = best
+                if (cur == null || s > cur.score) best = Hit(x, y, s)
+            }
+        } else {
+            for (y in hw until h - hw) {
+                val x = Math.round(-(b * y + c) / a).toInt()
+                if (x < hw || x >= w - hw) continue
+                val s = ncc(src, sx, sy, dst, x, y)
+                val cur = best
+                if (cur == null || s > cur.score) best = Hit(x, y, s)
+            }
+        }
+        return best?.takeIf { it.score >= Cfg.NCC_MIN }
+    }
+
+    // आगे: epipolar line पर खोज। पीछे: उलटी दिशा में जाँच (left-right check)
+    private fun findMatch(
+        g1: ByteArray, g2: ByteArray,
+        u: Int, v: Int,
+        f: Array<DoubleArray>, ft: Array<DoubleArray>
+    ): Hit? {
+        val hw = Cfg.PATCH
+        if (u < hw || v < hw || u >= Cfg.W - hw || v >= Cfg.H - hw) return null
+        val l2 = mv(f, doubleArrayOf(u.toDouble(), v.toDouble(), 1.0))
+        val fw = bestOnLine(g1, u, v, g2, l2) ?: return null
+        val l1 = mv(ft, doubleArrayOf(fw.x.toDouble(), fw.y.toDouble(), 1.0))
+        val back = bestOnLine(g2, fw.x, fw.y, g1, l1) ?: return null
+        if (abs(back.x - u) > 1 || abs(back.y - v) > 1) return null
+        return fw
+    }
+
+    // ---------- ग्रिड: हर keyframe के लिए सबसे अच्छा 3D बिंदु प्रति सेल ----------
+    class Grid {
+        val n = Cfg.GW * Cfg.GH
+        val valid = BooleanArray(n)
+        var pos = DoubleArray(n * 3)
+        val gap = DoubleArray(n) { Double.MAX_VALUE }
+        var rgb = ByteArray(n * 3)
+    }
+
+    fun matchInto(a: Keyframe, pa: Pose, b: Keyframe, pb: Pose, f: Array<DoubleArray>, g: Grid, stats: IntArray) {
+        val ft = tr(f)
+        val baseline = norm(sub(pa.c, pb.c))
+        for (gy in 0 until Cfg.GH) {
+            val v = Cfg.Y_MIN + gy * Cfg.STEP
+            for (gx in 0 until Cfg.GW) {
+                val u = Cfg.X_MIN + gx * Cfg.STEP
+                val hit = findMatch(a.gray, b.gray, u, v, f, ft) ?: continue
+                stats[0]++
+
+                val tri = triangulate(
+                    pa.c, ray(pa, u.toDouble(), v.toDouble()),
+                    pb.c, ray(pb, hit.x.toDouble(), hit.y.toDouble())
+                )
+                if (tri == null || !plausibleDepth(tri.first, pa, baseline, abs(u - hit.x).toDouble())) {
+                    stats[1]++
+                    continue
+                }
+
+                val idx = gy * Cfg.GW + gx
+                if (tri.second < g.gap[idx]) {
+                    g.valid[idx] = true
+                    g.gap[idx] = tri.second
+                    g.pos[idx * 3] = tri.first[0]
+                    g.pos[idx * 3 + 1] = tri.first[1]
+                    g.pos[idx * 3 + 2] = tri.first[2]
+                    val px = (v * Cfg.W + u) * 3
+                    g.rgb[idx * 3] = a.rgb[px]
+                    g.rgb[idx * 3 + 1] = a.rgb[px + 1]
+                    g.rgb[idx * 3 + 2] = a.rgb[px + 2]
+                }
+            }
+        }
+    }
+
+    // ---------- सतह: hole filling, smoothing, त्रिकोण ----------
+    private fun edgeLen(g: Grid, i: Int, j: Int): Double {
+        val dx = g.pos[i * 3] - g.pos[j * 3]
+        val dy = g.pos[i * 3 + 1] - g.pos[j * 3 + 1]
+        val dz = g.pos[i * 3 + 2] - g.pos[j * 3 + 2]
+        return sqrt(dx * dx + dy * dy + dz * dz)
+    }
+
+    private fun okTri(g: Grid, i: Int, j: Int, k: Int): Boolean =
+        edgeLen(g, i, j) < Cfg.MESH_MAX_EDGE &&
+            edgeLen(g, j, k) < Cfg.MESH_MAX_EDGE &&
+            edgeLen(g, i, k) < Cfg.MESH_MAX_EDGE
+
+    // खाली सेल को 3+ पड़ोसियों के औसत से भरता है
+    private fun fillHoles(g: Grid) {
+        val gw = Cfg.GW
+        val gh = Cfg.GH
+        val newPos = g.pos.copyOf()
+        val newRgb = g.rgb.copyOf()
+        val fill = BooleanArray(g.n)
+
+        for (idx in 0 until g.n) {
+            if (g.valid[idx]) continue
+            val gx = idx % gw
+            val gy = idx / gw
+            var cnt = 0
+            var sx = 0.0
+            var sy = 0.0
+            var sz = 0.0
+            var src = -1
+            for (d in NB) {
+                val nx = gx + d[0]
+                val ny = gy + d[1]
+                if (nx < 0 || ny < 0 || nx >= gw || ny >= gh) continue
+                val k = ny * gw + nx
+                if (!g.valid[k]) continue
+                cnt++
+                sx += g.pos[k * 3]
+                sy += g.pos[k * 3 + 1]
+                sz += g.pos[k * 3 + 2]
+                if (src < 0) src = k
+            }
+            if (cnt >= 3) {
+                fill[idx] = true
+                newPos[idx * 3] = sx / cnt
+                newPos[idx * 3 + 1] = sy / cnt
+                newPos[idx * 3 + 2] = sz / cnt
+                newRgb[idx * 3] = g.rgb[src * 3]
+                newRgb[idx * 3 + 1] = g.rgb[src * 3 + 1]
+                newRgb[idx * 3 + 2] = g.rgb[src * 3 + 2]
+            }
+        }
+        for (i in 0 until g.n) if (fill[i]) g.valid[i] = true
+        g.pos = newPos
+        g.rgb = newRgb
+    }
+
+    // एक बार Laplacian smoothing
+    private fun smooth(g: Grid) {
+        val gw = Cfg.GW
+        val gh = Cfg.GH
+        val newPos = g.pos.copyOf()
+        for (idx in 0 until g.n) {
+            if (!g.valid[idx]) continue
+            val gx = idx % gw
+            val gy = idx / gw
+            var cnt = 0
+            var sx = 0.0
+            var sy = 0.0
+            var sz = 0.0
+            for (d in NB) {
+                val nx = gx + d[0]
+                val ny = gy + d[1]
+                if (nx < 0 || ny < 0 || nx >= gw || ny >= gh) continue
+                val k = ny * gw + nx
+                if (!g.valid[k]) continue
+                cnt++
+                sx += g.pos[k * 3]
+                sy += g.pos[k * 3 + 1]
+                sz += g.pos[k * 3 + 2]
+            }
+            if (cnt >= 2) {
+                newPos[idx * 3] = 0.6 * g.pos[idx * 3] + 0.4 * (sx / cnt)
+                newPos[idx * 3 + 1] = 0.6 * g.pos[idx * 3 + 1] + 0.4 * (sy / cnt)
+                newPos[idx * 3 + 2] = 0.6 * g.pos[idx * 3 + 2] + 0.4 * (sz / cnt)
+            }
+        }
+        g.pos = newPos
+    }
+
+    class MeshBuilder {
+        private val pos = FloatArray(Cfg.MAX_VERTS * 3)
+        private val col = ByteArray(Cfg.MAX_VERTS * 3)
+        private val tri = IntArray(Cfg.MAX_TRIS * 3)
+        var vCount = 0
+            private set
+        var tCount = 0
+            private set
+
+        fun addVertex(x: Double, y: Double, z: Double, r: Byte, g: Byte, b: Byte): Int {
+            if (vCount >= Cfg.MAX_VERTS) return -1
+            val i = vCount
+            pos[i * 3] = x.toFloat()
+            pos[i * 3 + 1] = y.toFloat()
+            pos[i * 3 + 2] = z.toFloat()
+            col[i * 3] = r
+            col[i * 3 + 1] = g
+            col[i * 3 + 2] = b
+            vCount++
+            return i
+        }
+
+        fun addTri(a: Int, b: Int, c: Int) {
+            if (a < 0 || b < 0 || c < 0 || tCount >= Cfg.MAX_TRIS) return
+            tri[tCount * 3] = a
+            tri[tCount * 3 + 1] = b
+            tri[tCount * 3 + 2] = c
+            tCount++
+        }
+
+        fun toData(): MeshData =
+            MeshData(pos.copyOf(vCount * 3), col.copyOf(vCount * 3), tri.copyOf(tCount * 3))
+    }
+
+    fun emitSurface(g: Grid, mb: MeshBuilder) {
+        fillHoles(g)
+        smooth(g)
+
+        val idx = IntArray(g.n) { -1 }
+        for (k in 0 until g.n) {
+            if (!g.valid[k]) continue
+            idx[k] = mb.addVertex(
+                g.pos[k * 3], g.pos[k * 3 + 1], g.pos[k * 3 + 2],
+                g.rgb[k * 3], g.rgb[k * 3 + 1], g.rgb[k * 3 + 2]
+            )
+        }
+
+        val gw = Cfg.GW
+        for (gy in 0 until Cfg.GH - 1) {
+            for (gx in 0 until gw - 1) {
+                val a = gy * gw + gx
+                val b = a + 1
+                val c = a + gw
+                val d = c + 1
+                if (!(g.valid[a] && g.valid[b] && g.valid[c] && g.valid[d])) continue
+                if (okTri(g, a, b, d)) mb.addTri(idx[a], idx[b], idx[d])
+                if (okTri(g, a, d, c)) mb.addTri(idx[a], idx[d], idx[c])
+            }
+        }
+    }
+}
+
+// ============================================================
+//  मेश डेटा: .zai3d (ऐप का अपना फ़ॉर्मेट) और .ply (मानक फ़ॉर्मेट)
+// ============================================================
+class MeshData(val pos: FloatArray, val col: ByteArray, val tri: IntArray) {
+    val vCount: Int get() = pos.size / 3
+    val tCount: Int get() = tri.size / 3
+
+    fun saveZai3d(file: File) {
+        DataOutputStream(BufferedOutputStream(FileOutputStream(file))).use { o ->
+            o.write(MAGIC.toByteArray(Charsets.US_ASCII))
+            o.writeInt(vCount)
+            o.writeInt(tCount)
+            for (i in 0 until vCount) {
+                o.writeFloat(pos[i * 3])
+                o.writeFloat(pos[i * 3 + 1])
+                o.writeFloat(pos[i * 3 + 2])
+                o.writeByte(col[i * 3].toInt())
+                o.writeByte(col[i * 3 + 1].toInt())
+                o.writeByte(col[i * 3 + 2].toInt())
+            }
+            for (k in 0 until tCount * 3) o.writeInt(tri[k])
+        }
+    }
+
+    // Binary little-endian PLY: कई 3D ऐप और कंप्यूटर पर खुलती है
+    fun savePly(file: File) {
+        val header = buildString {
+            append("ply\n")
+            append("format binary_little_endian 1.0\n")
+            append("element vertex $vCount\n")
+            append("property float x\n")
+            append("property float y\n")
+            append("property float z\n")
+            append("property uchar red\n")
+            append("property uchar green\n")
+            append("property uchar blue\n")
+            append("element face $tCount\n")
+            append("property list uchar int vertex_indices\n")
+            append("end_header\n")
+        }.toByteArray(Charsets.US_ASCII)
+
+        val body = ByteBuffer.allocate(vCount * 15 + tCount * 13).order(ByteOrder.LITTLE_ENDIAN)
+        for (i in 0 until vCount) {
+            body.putFloat(pos[i * 3])
+            body.putFloat(pos[i * 3 + 1])
+            body.putFloat(pos[i * 3 + 2])
+            body.put(col[i * 3])
+            body.put(col[i * 3 + 1])
+            body.put(col[i * 3 + 2])
+        }
+        for (t in 0 until tCount) {
+            body.put(3.toByte())
+            body.putInt(tri[t * 3])
+            body.putInt(tri[t * 3 + 1])
+            body.putInt(tri[t * 3 + 2])
+        }
+        FileOutputStream(file).use { out ->
+            out.write(header)
+            out.write(body.array())
+        }
+    }
+
+    companion object {
+        const val MAGIC = "ZAI3D_V1"
+
+        fun loadZai3d(file: File): MeshData? {
+            if (!file.exists()) return null
+            return DataInputStream(BufferedInputStream(FileInputStream(file))).use { inp ->
+                val magic = ByteArray(MAGIC.length)
+                inp.readFully(magic)
+                if (String(magic, Charsets.US_ASCII) != MAGIC) return@use null
+                val v = inp.readInt()
+                val t = inp.readInt()
+                if (v <= 0 || t < 0) return@use null
+
+                val pos = FloatArray(v * 3)
+                val col = ByteArray(v * 3)
+                for (i in 0 until v) {
+                    pos[i * 3] = inp.readFloat()
+                    pos[i * 3 + 1] = inp.readFloat()
+                    pos[i * 3 + 2] = inp.readFloat()
+                    col[i * 3] = inp.readByte()
+                    col[i * 3 + 1] = inp.readByte()
+                    col[i * 3 + 2] = inp.readByte()
+                }
+                val tri = IntArray(t * 3)
+                for (k in tri.indices) tri[k] = inp.readInt()
+                MeshData(pos, col, tri)
+            }
+        }
+    }
+}
+
+// ============================================================
+//  पूरी पाइपलाइन: keyframes -> जोड़े -> मैच -> सतह -> मेश
+// ============================================================
+object Reconstructor {
+
+    class Result(val mesh: MeshData, val pairs: Int, val matches: Int, val rejected: Int)
+
+    fun run(frames: List<Keyframe>, onProgress: (Int) -> Unit): Result {
+        val mb = Geo.MeshBuilder()
+        val poses = frames.map { Geo.poseOf(it.heading) }
+        val stats = IntArray(2)
+        var pairs = 0
+
+        var i = 0
+        while (i < frames.size &&
+            pairs < Cfg.MAX_PAIRS &&
+            mb.vCount < Cfg.MAX_VERTS - Cfg.GW * Cfg.GH
+        ) {
+            val partners = partnersOf(frames, i)
+            if (partners.isNotEmpty()) {
+                val g = Geo.Grid()
+                for (j in partners) {
+                    pairs++
+                    Geo.matchInto(
+                        frames[i], poses[i], frames[j], poses[j],
+                        Geo.fundamental(poses[i], poses[j]), g, stats
+                    )
+                }
+                Geo.emitSurface(g, mb)
+            }
+            onProgress(i * 100 / frames.size)
+            i += 2
+        }
+        onProgress(100)
+        return Result(mb.toData(), pairs, stats[0], stats[1])
+    }
+
+    // फ़्रेम i के लिए अधिकतम 2 साथी फ़्रेम जो सही कोण पर घूमे हों
+    private fun partnersOf(frames: List<Keyframe>, i: Int): List<Int> {
+        val out = ArrayList<Int>()
+        for (k in i + 1 until frames.size) {
+            val d = abs(Geo.wrapAngle(frames[k].heading - frames[i].heading))
+            if (d >= Cfg.MIN_PAIR_RAD && d <= Cfg.MAX_PAIR_RAD) {
+                out.add(k)
+                if (out.size == 2) break
+            }
+        }
+        return out
+    }
+}
+
+// ============================================================
+//  OpenGL ES 2.0 व्यूअर: Solid (रोशनी वाले त्रिकोण) और Points मोड
+// ============================================================
+private const val STRIDE = 10   // हर vertex: pos(3) + color(4) + normal(3)
+
+class ZAI3DGLSurfaceView(context: Context) : GLSurfaceView(context) {
+
+    private val renderer = ZAI3DRenderer()
+    private var prevX = 0f
+    private var prevY = 0f
+
+    init {
+        setEGLContextClientVersion(2)
+        setRenderer(renderer)
+        renderMode = RENDERMODE_WHEN_DIRTY
+    }
+
+    fun showMesh(data: MeshData) {
+        queueEvent {
+            renderer.setModel(data)
+            requestRender()
+        }
+    }
+
+    fun setSolid(on: Boolean) {
+        queueEvent {
+            renderer.solid = on
+            requestRender()
+        }
+    }
+
+    override fun onTouchEvent(e: MotionEvent): Boolean {
+        when (e.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                prevX = e.x
+                prevY = e.y
+            }
+            MotionEvent.ACTION_MOVE -> {
+                renderer.angleY += (e.x - prevX) * 0.45f
+                renderer.angleX += (e.y - prevY) * 0.45f
+                prevX = e.x
+                prevY = e.y
+                requestRender()
+            }
+        }
+        return true
+    }
+}
+
+class ZAI3DRenderer : GLSurfaceView.Renderer {
+
+    @Volatile var angleX = 15f
+    @Volatile var angleY = 30f
+    @Volatile var solid = true
+
+    private val proj = FloatArray(16)
+    private val view = FloatArray(16)
+    private val rx = FloatArray(16)
+    private val ry = FloatArray(16)
+    private val model = FloatArray(16)
+    private val mv = FloatArray(16)
+    private val mvp = FloatArray(16)
+
+    private var program = 0
+    private var uMvp = -1
+    private var uPointSize = -1
+    private var uMode = -1
+
+    private var meshBuf: FloatBuffer? = null
+    private var meshCount = 0
+    private var pointBuf: FloatBuffer? = null
+    private var pointCount = 0
+
+    private val vsCode = """
+        uniform mat4 uMVP;
+        uniform float uPointSize;
+        attribute vec3 aPos;
+        attribute vec4 aCol;
+        attribute vec3 aNor;
+        varying vec4 vCol;
+        varying vec3 vNor;
+        void main() {
+            gl_Position = uMVP * vec4(aPos, 1.0);
+            gl_PointSize = uPointSize;
+            vCol = aCol;
+            vNor = aNor;
+        }
+    """.trimIndent()
+
+    private val fsCode = """
+        precision mediump float;
+        uniform float uMode;
+        varying vec4 vCol;
+        varying vec3 vNor;
+        void main() {
+            if (uMode < 0.5) {
+                vec2 p = gl_PointCoord * 2.0 - 1.0;
+                float a = exp(-dot(p, p) * 3.0);
+                if (a < 0.03) discard;
+                gl_FragColor = vec4(vCol.rgb, a * 0.9);
+            } else {
+                vec3 n = normalize(vNor);
+                float l = abs(dot(n, normalize(vec3(0.3, 0.5, 1.0))));
+                gl_FragColor = vec4(vCol.rgb * (0.35 + 0.65 * l), 1.0);
+            }
+        }
+    """.trimIndent()
+
+    // मॉडल को केंद्र में लाकर 0.6 त्रिज्या में फ़िट करता है, फिर buffers बनाता है
+    fun setModel(d: MeshData) {
+        val n = d.vCount
+        if (n == 0) return
+
+        val p = d.pos.copyOf()
+        var cx = 0.0
+        var cy = 0.0
+        var cz = 0.0
+        for (i in 0 until n) {
+            cx += p[i * 3]
+            cy += p[i * 3 + 1]
+            cz += p[i * 3 + 2]
+        }
+        cx /= n
+        cy /= n
+        cz /= n
+
+        var maxR = 1e-6
+        for (i in 0 until n) {
+            p[i * 3] -= cx.toFloat()
+            p[i * 3 + 1] -= cy.toFloat()
+            p[i * 3 + 2] -= cz.toFloat()
+            val dx = p[i * 3].toDouble()
+            val dy = p[i * 3 + 1].toDouble()
+            val dz = p[i * 3 + 2].toDouble()
+            val r = sqrt(dx * dx + dy * dy + dz * dz)
+            if (r > maxR) maxR = r
+        }
+        val s = (0.6 / maxR).toFloat()
+        for (k in p.indices) p[k] *= s
+
+        val pts = FloatArray(n * STRIDE)
+        for (i in 0 until n) {
+            val o = i * STRIDE
+            pts[o] = p[i * 3]
+            pts[o + 1] = p[i * 3 + 1]
+            pts[o + 2] = p[i * 3 + 2]
+            pts[o + 3] = (d.col[i * 3].toInt() and 0xFF) / 255f
+            pts[o + 4] = (d.col[i * 3 + 1].toInt() and 0xFF) / 255f
+            pts[o + 5] = (d.col[i * 3 + 2].toInt() and 0xFF) / 255f
+            pts[o + 6] = 1f
+        }
+        pointBuf = toBuffer(pts)
+        pointCount = n
+
+        val t = d.tCount
+        if (t > 0) {
+            val arr = FloatArray(t * 3 * STRIDE)
+            var o = 0
+            for (k in 0 until t) {
+                val a = d.tri[k * 3]
+                val b = d.tri[k * 3 + 1]
+                val c = d.tri[k * 3 + 2]
+                val e1x = (p[b * 3] - p[a * 3]).toDouble()
+                val e1y = (p[b * 3 + 1] - p[a * 3 + 1]).toDouble()
+                val e1z = (p[b * 3 + 2] - p[a * 3 + 2]).toDouble()
+                val e2x = (p[c * 3] - p[a * 3]).toDouble()
+                val e2y = (p[c * 3 + 1] - p[a * 3 + 1]).toDouble()
+                val e2z = (p[c * 3 + 2] - p[a * 3 + 2]).toDouble()
+                var nx = e1y * e2z - e1z * e2y
+                var ny = e1z * e2x - e1x * e2z
+                var nz = e1x * e2y - e1y * e2x
+                val len = max(sqrt(nx * nx + ny * ny + nz * nz), 1e-12)
+                nx /= len
+                ny /= len
+                nz /= len
+
+                for (vi in intArrayOf(a, b, c)) {
+                    arr[o++] = p[vi * 3]
+                    arr[o++] = p[vi * 3 + 1]
+                    arr[o++] = p[vi * 3 + 2]
+                    arr[o++] = (d.col[vi * 3].toInt() and 0xFF) / 255f
+                    arr[o++] = (d.col[vi * 3 + 1].toInt() and 0xFF) / 255f
+                    arr[o++] = (d.col[vi * 3 + 2].toInt() and 0xFF) / 255f
+                    arr[o++] = 1f
+                    arr[o++] = nx.toFloat()
+                    arr[o++] = ny.toFloat()
+                    arr[o++] = nz.toFloat()
+                }
+            }
+            meshBuf = toBuffer(arr)
+            meshCount = t * 3
+        } else {
+            meshBuf = null
+            meshCount = 0
+        }
+    }
+
+    private fun toBuffer(a: FloatArray): FloatBuffer =
+        ByteBuffer.allocateDirect(a.size * 4)
+            .order(ByteOrder.nativeOrder())
+            .asFloatBuffer()
+            .apply { put(a); position(0) }
+
+    override fun onSurfaceCreated(unused: GL10?, config: EGLConfig?) {
+        GLES20.glClearColor(0.01f, 0.02f, 0.09f, 1f)
+        GLES20.glEnable(GLES20.GL_DEPTH_TEST)
+
+        val vs = compile(GLES20.GL_VERTEX_SHADER, vsCode)
+        val fs = compile(GLES20.GL_FRAGMENT_SHADER, fsCode)
+        program = GLES20.glCreateProgram()
+        GLES20.glAttachShader(program, vs)
+        GLES20.glAttachShader(program, fs)
+        GLES20.glLinkProgram(program)
+
+        uMvp = GLES20.glGetUniformLocation(program, "uMVP")
+        uPointSize = GLES20.glGetUniformLocation(program, "uPointSize")
+        uMode = GLES20.glGetUniformLocation(program, "uMode")
+    }
+
+    override fun onSurfaceChanged(unused: GL10?, width: Int, height: Int) {
+        GLES20.glViewport(0, 0, width, height)
+        val ratio = width.toFloat() / max(height, 1).toFloat()
+        Matrix.frustumM(proj, 0, -ratio, ratio, -1f, 1f, 1.5f, 10f)
+    }
+
+    override fun onDrawFrame(unused: GL10?) {
+        GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT or GLES20.GL_DEPTH_BUFFER_BIT)
+
+        val useMesh = solid && meshBuf != null && meshCount > 0
+        val buf = (if (useMesh) meshBuf else pointBuf) ?: return
+        val count = if (useMesh) meshCount else pointCount
+        if (count <= 0) return
+
+        Matrix.setLookAtM(view, 0, 0f, 0f, 2.6f, 0f, 0f, 0f, 0f, 1f, 0f)
+        Matrix.setIdentityM(rx, 0)
+        Matrix.setIdentityM(ry, 0)
+        Matrix.rotateM(rx, 0, angleX, 1f, 0f, 0f)
+        Matrix.rotateM(ry, 0, angleY, 0f, 1f, 0f)
+        Matrix.multiplyMM(model, 0, ry, 0, rx, 0)
+        Matrix.multiplyMM(mv, 0, view, 0, model, 0)
+        Matrix.multiplyMM(mvp, 0, proj, 0, mv, 0)
+
+        GLES20.glUseProgram(program)
+        GLES20.glUniformMatrix4fv(uMvp, 1, false, mvp, 0)
+        GLES20.glUniform1f(uPointSize, 6f)
+
+        if (useMesh) {
+            GLES20.glDisable(GLES20.GL_BLEND)
+            GLES20.glDepthMask(true)
+            GLES20.glUniform1f(uMode, 1f)
+        } else {
+            GLES20.glEnable(GLES20.GL_BLEND)
+            GLES20.glBlendFunc(GLES20.GL_SRC_ALPHA, GLES20.GL_ONE_MINUS_SRC_ALPHA)
+            GLES20.glDepthMask(false)
+            GLES20.glUniform1f(uMode, 0f)
+        }
+
+        val posH = GLES20.glGetAttribLocation(program, "aPos")
+        val colH = GLES20.glGetAttribLocation(program, "aCol")
+        val norH = GLES20.glGetAttribLocation(program, "aNor")
+        bind(posH, 3, 0, buf)
+        bind(colH, 4, 3, buf)
+        bind(norH, 3, 7, buf)
+
+        GLES20.glDrawArrays(if (useMesh) GLES20.GL_TRIANGLES else GLES20.GL_POINTS, 0, count)
+
+        if (posH >= 0) GLES20.glDisableVertexAttribArray(posH)
+        if (colH >= 0) GLES20.glDisableVertexAttribArray(colH)
+        if (norH >= 0) GLES20.glDisableVertexAttribArray(norH)
+        GLES20.glDepthMask(true)
+    }
+
+    private fun bind(handle: Int, size: Int, offsetFloats: Int, buf: FloatBuffer) {
+        if (handle < 0) return
+        buf.position(offsetFloats)
+        GLES20.glEnableVertexAttribArray(handle)
+        GLES20.glVertexAttribPointer(handle, size, GLES20.GL_FLOAT, false, STRIDE * 4, buf)
+        buf.position(0)
+    }
+
+    private fun compile(type: Int, src: String): Int {
+        val s = GLES20.glCreateShader(type)
+        GLES20.glShaderSource(s, src)
+        GLES20.glCompileShader(s)
+        return s
+    }
+}
+
+// ============================================================
+//  मुख्य स्क्रीन: कैमरा, लॉक, स्कैन, प्रोग्रेस, सफलता, व्यूअर
+// ============================================================
 class MainActivity : AppCompatActivity() {
 
     companion object {
-        private const val REQ_CODE = 101
-        private const val CROP_SIZE = 48
-        private const val FOCAL_LENGTH = 520.0f
-        private const val BASELINE_DIST = 0.08f
+        private const val REQ_CAMERA = 101
     }
 
-    private lateinit var cameraScreenLayout: LinearLayout
-    private lateinit var viewerScreenLayout: LinearLayout
-
+    private lateinit var cameraPanel: LinearLayout
+    private lateinit var viewerPanel: LinearLayout
     private lateinit var previewView: PreviewView
+    private lateinit var lockBox: View
     private lateinit var statusTv: TextView
-    private lateinit var captureBtn: Button
-    private lateinit var openViewerBtn: Button
-    private lateinit var share3DBtn: Button
-    private lateinit var hintTv: TextView
-    private lateinit var boundingBoxView: View
+    private lateinit var progressBar: ProgressBar
+    private lateinit var scanBtn: Button
+    private lateinit var viewerBtn: Button
     private lateinit var viewerInfoTv: TextView
-    private var glSurfaceView: ZAI3DGLSurfaceView? = null
+    private lateinit var modeBtn: Button
+    private lateinit var glView: ZAI3DGLSurfaceView
+    private lateinit var sensorManager: SensorManager
 
-    private var cameraExecutor: ExecutorService? = null
-    private var videoCapture: VideoCapture<Recorder>? = null
-    private var activeRecording: Recording? = null
+    private val analysisExec: ExecutorService = Executors.newSingleThreadExecutor()
+    private val processingExec: ExecutorService = Executors.newSingleThreadExecutor()
+    private val collector = FrameCollector()
+    private val rotMatrix = FloatArray(9)
 
-    @Volatile private var isLocked = false
-    @Volatile private var isRecording = false
-    private var tempVideoFile: File? = null
+    @Volatile private var locked = false
+    @Volatile private var scanning = false
+    @Volatile private var headingRad: Double? = null
+    private var solidMode = true
 
-    // Layer 1 & Layer 2 Buffers: Stores RGB + Epipolar Depth per frame
-    private val zaiFrameBufferList = ArrayList<ZAISliceFrame>()
-    private var previousLumaGrid: FloatArray? = null
-    private var latestZ3DData: ByteArray? = null
-    private var latestShareableUri: Uri? = null
+    private val sensorListener = object : SensorEventListener {
+        override fun onSensorChanged(event: SensorEvent) {
+            SensorManager.getRotationMatrixFromVector(rotMatrix, event.values)
+            // पीछे वाले कैमरे की view दिशा (device का -Z) का पूर्व और उत्तर घटक
+            val east = -rotMatrix[2].toDouble()
+            val north = -rotMatrix[5].toDouble()
+            headingRad = atan2(east, north)
+        }
+        override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {}
+    }
 
-    data class ZAISliceFrame(
-        val rgbBytes: ByteArray,
-        val depthMap: FloatArray
-    )
+    // स्कैन के दौरान कोण और फ़्रेम संख्या हर 300ms पर दिखाता है
+    private val ticker = object : Runnable {
+        override fun run() {
+            if (!scanning) return
+            val deg = collector.sweptDeg()
+            setStatus("🔴 स्कैन जारी: ${"%.0f".format(deg)}° | फ़्रेम ${collector.size()}", "#F87171")
+            statusTv.postDelayed(this, 300)
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        cameraExecutor = Executors.newSingleThreadExecutor()
 
-        val rootContainer = FrameLayout(this).apply {
-            layoutParams = FrameLayout.LayoutParams(-1, -1)
-            setBackgroundColor(Color.parseColor("#0F172A"))
-        }
+        val root = FrameLayout(this).apply { setBackgroundColor(Color.parseColor("#0F172A")) }
 
-        // ==================== 1. CAMERA SCREEN ====================
-        cameraScreenLayout = LinearLayout(this).apply {
+        // ---------- कैमरा स्क्रीन ----------
+        cameraPanel = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            layoutParams = LinearLayout.LayoutParams(-1, -1)
         }
 
         val titleTv = TextView(this).apply {
-            text = "🤖 ZAI 3D All-Layer Engine"
+            text = "🤖 ZAI 3D Camera"
             textSize = 18f
             setTypeface(null, Typeface.BOLD)
             setTextColor(Color.WHITE)
             gravity = Gravity.CENTER
-            setPadding(0, 30, 0, 10)
+            setPadding(0, 40, 0, 10)
         }
 
         statusTv = TextView(this).apply {
-            text = "Status: AI Z Ready (RGB + Epipolar + Mesh + Share)"
-            textSize = 13f
+            text = "लॉक करने के लिए preview को देर तक दबाएँ"
+            textSize = 14f
             setTextColor(Color.parseColor("#38BDF8"))
             gravity = Gravity.CENTER
-            setPadding(0, 0, 0, 10)
+            setPadding(16, 0, 16, 10)
         }
 
-        val frameLayout = FrameLayout(this).apply {
+        progressBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+            max = 100
+            progress = 0
+            layoutParams = LinearLayout.LayoutParams(-1, 16).apply { setMargins(40, 0, 40, 8) }
+        }
+
+        val frame = FrameLayout(this).apply {
             layoutParams = LinearLayout.LayoutParams(-1, 0, 1f)
         }
 
         previewView = PreviewView(this).apply {
             layoutParams = FrameLayout.LayoutParams(-1, -1)
+            setOnLongClickListener { toggleLock(); true }
         }
 
-        boundingBoxView = View(this).apply {
-            layoutParams = FrameLayout.LayoutParams(420, 420).apply {
-                gravity = Gravity.CENTER
-            }
+        lockBox = View(this).apply {
+            layoutParams = FrameLayout.LayoutParams(420, 420, Gravity.CENTER)
             background = GradientDrawable().apply {
                 setColor(Color.TRANSPARENT)
                 setStroke(6, Color.parseColor("#38BDF8"))
@@ -128,674 +1133,312 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-        hintTv = TextView(this).apply {
-            text = "📦 Target Box: Long-Press Screen to Lock Object"
-            textSize = 12f
-            setTextColor(Color.parseColor("#38BDF8"))
-            gravity = Gravity.CENTER
-            setPadding(0, 20, 0, 0)
-        }
+        frame.addView(previewView)
+        frame.addView(lockBox)
 
-        frameLayout.addView(previewView)
-        frameLayout.addView(boundingBoxView)
-        frameLayout.addView(hintTv)
-
-        val controlLayout = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER
-            setPadding(20, 20, 20, 30)
-            setBackgroundColor(Color.parseColor("#1E293B"))
-        }
-
-        captureBtn = Button(this).apply {
-            text = "🔴 Start 360° ZAI 3D Capture"
+        scanBtn = Button(this).apply {
+            text = "🔴 360° 3D स्कैन शुरू करें"
             textSize = 15f
             setTypeface(null, Typeface.BOLD)
             setBackgroundColor(Color.parseColor("#10B981"))
             setTextColor(Color.WHITE)
-            setOnClickListener { toggleVideoCapture() }
-            layoutParams = LinearLayout.LayoutParams(-1, 120).apply {
-                setMargins(0, 0, 0, 12)
-            }
+            setOnClickListener { toggleScan() }
+            layoutParams = LinearLayout.LayoutParams(-1, 130).apply { setMargins(40, 16, 40, 12) }
         }
 
-        val bottomRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            layoutParams = LinearLayout.LayoutParams(-1, 120)
-        }
-
-        openViewerBtn = Button(this).apply {
-            text = "🧊 3D Viewer"
-            textSize = 14f
+        viewerBtn = Button(this).apply {
+            text = "🧊 3D व्यूअर खोलें"
+            textSize = 15f
             setTypeface(null, Typeface.BOLD)
             setBackgroundColor(Color.parseColor("#3B82F6"))
             setTextColor(Color.WHITE)
-            setOnClickListener { open3DModelViewer() }
-            layoutParams = LinearLayout.LayoutParams(0, -1, 1f).apply {
-                setMargins(0, 0, 8, 0)
-            }
+            setOnClickListener { openViewer() }
+            layoutParams = LinearLayout.LayoutParams(-1, 130).apply { setMargins(40, 0, 40, 40) }
         }
 
-        share3DBtn = Button(this).apply {
-            text = "📤 Share 3D"
-            textSize = 14f
-            setTypeface(null, Typeface.BOLD)
-            setBackgroundColor(Color.parseColor("#8B5CF6"))
-            setTextColor(Color.WHITE)
-            setOnClickListener { share3DInteractiveModel() }
-            layoutParams = LinearLayout.LayoutParams(0, -1, 1f).apply {
-                setMargins(8, 0, 0, 0)
-            }
-        }
+        cameraPanel.addView(titleTv)
+        cameraPanel.addView(statusTv)
+        cameraPanel.addView(progressBar)
+        cameraPanel.addView(frame)
+        cameraPanel.addView(scanBtn)
+        cameraPanel.addView(viewerBtn)
 
-        bottomRow.addView(openViewerBtn)
-        bottomRow.addView(share3DBtn)
-
-        controlLayout.addView(captureBtn)
-        controlLayout.addView(bottomRow)
-
-        cameraScreenLayout.addView(titleTv)
-        cameraScreenLayout.addView(statusTv)
-        cameraScreenLayout.addView(frameLayout)
-        cameraScreenLayout.addView(controlLayout)
-
-        // ==================== 2. 3D MODEL VIEWER SCREEN ====================
-        viewerScreenLayout = LinearLayout(this).apply {
+        // ---------- व्यूअर स्क्रीन ----------
+        viewerPanel = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            visibility = View.GONE
-            layoutParams = LinearLayout.LayoutParams(-1, -1)
             setBackgroundColor(Color.parseColor("#020617"))
+            visibility = View.GONE
         }
 
-        val viewerHeader = LinearLayout(this).apply {
+        val header = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(20, 25, 20, 20)
+            setPadding(16, 40, 16, 16)
             setBackgroundColor(Color.parseColor("#1E293B"))
         }
 
-        val backToCamBtn = Button(this).apply {
-            text = "⬅ Camera"
-            setBackgroundColor(Color.parseColor("#475569"))
-            setTextColor(Color.WHITE)
-            setOnClickListener { close3DModelViewer() }
+        val backBtn = Button(this).apply {
+            text = "⬅ कैमरा"
+            setOnClickListener { closeViewer() }
+        }
+
+        modeBtn = Button(this).apply {
+            text = "🔷 Solid"
+            setOnClickListener { toggleMode() }
         }
 
         viewerInfoTv = TextView(this).apply {
-            text = "  🧊 ZAI 3D Mesh Viewer"
-            textSize = 14f
+            textSize = 13f
             setTypeface(null, Typeface.BOLD)
             setTextColor(Color.parseColor("#38BDF8"))
+            setPadding(16, 0, 0, 0)
             layoutParams = LinearLayout.LayoutParams(0, -2, 1f)
         }
 
-        val viewerShareBtn = Button(this).apply {
-            text = "📤 Share"
-            setBackgroundColor(Color.parseColor("#8B5CF6"))
-            setTextColor(Color.WHITE)
-            setOnClickListener { share3DInteractiveModel() }
-        }
+        header.addView(backBtn)
+        header.addView(modeBtn)
+        header.addView(viewerInfoTv)
 
-        viewerHeader.addView(backToCamBtn)
-        viewerHeader.addView(viewerInfoTv)
-        viewerHeader.addView(viewerShareBtn)
+        glView = ZAI3DGLSurfaceView(this)
 
-        val glContainer = FrameLayout(this).apply {
-            layoutParams = LinearLayout.LayoutParams(-1, 0, 1f)
-        }
-        glSurfaceView = ZAI3DGLSurfaceView(this)
-        glContainer.addView(glSurfaceView)
+        viewerPanel.addView(header)
+        viewerPanel.addView(glView, LinearLayout.LayoutParams(-1, 0, 1f))
 
-        val viewerFooterTv = TextView(this).apply {
-            text = "👆 Touch & Drag to rotate 360° | Solid Triangulated 3D Mesh"
-            textSize = 12f
-            setTextColor(Color.parseColor("#94A3B8"))
-            gravity = Gravity.CENTER
-            setPadding(16, 20, 16, 30)
-            setBackgroundColor(Color.parseColor("#1E293B"))
-        }
+        root.addView(cameraPanel)
+        root.addView(viewerPanel)
+        setContentView(root)
 
-        viewerScreenLayout.addView(viewerHeader)
-        viewerScreenLayout.addView(glContainer)
-        viewerScreenLayout.addView(viewerFooterTv)
-
-        rootContainer.addView(cameraScreenLayout)
-        rootContainer.addView(viewerScreenLayout)
-        setContentView(rootContainer)
-
-        if (allPermissionsGranted()) {
+        if (hasCameraPermission()) {
             startCamera()
         } else {
-            ActivityCompat.requestPermissions(
-                this,
-                arrayOf(Manifest.permission.CAMERA, Manifest.permission.RECORD_AUDIO),
-                REQ_CODE
-            )
-        }
-
-        previewView.setOnLongClickListener {
-            if (isRecording) {
-                Toast.makeText(this, "Cannot unlock while recording!", Toast.LENGTH_SHORT).show()
-                return@setOnLongClickListener true
-            }
-            isLocked = !isLocked
-            if (isLocked) {
-                statusTv.text = "🔒 Locked: Object Isolated (Ready for 3D Triangulation)"
-                statusTv.setTextColor(Color.parseColor("#34D399"))
-                hintTv.text = "🔒 OBJECT LOCKED - Rotate Camera Around Object"
-                hintTv.setTextColor(Color.parseColor("#34D399"))
-                (boundingBoxView.background as GradientDrawable).setStroke(8, Color.parseColor("#10B981"))
-                Toast.makeText(this, "Object Locked by ZAI!", Toast.LENGTH_SHORT).show()
-            } else {
-                statusTv.text = "Status: Unlocked. Long-press to lock."
-                statusTv.setTextColor(Color.parseColor("#38BDF8"))
-                hintTv.text = "📦 Target Box: Long-Press Screen to Lock Object"
-                hintTv.setTextColor(Color.parseColor("#38BDF8"))
-                (boundingBoxView.background as GradientDrawable).setStroke(6, Color.parseColor("#38BDF8"))
-                Toast.makeText(this, "Object Unlocked", Toast.LENGTH_SHORT).show()
-            }
-            true
+            ActivityCompat.requestPermissions(this, arrayOf(Manifest.permission.CAMERA), REQ_CAMERA)
         }
     }
 
-    private fun open3DModelViewer() {
-        val dataToLoad = latestZ3DData ?: loadLatestZ3DFromStorage()
-        if (dataToLoad != null) {
-            glSurfaceView?.loadZ3DModel(dataToLoad)
-            viewerInfoTv.text = "  🧊 ZAI 3D (${dataToLoad.size / 1024} KB)"
-        } else {
-            Toast.makeText(this, "Showing Demo 3D Mesh. Capture an object first!", Toast.LENGTH_LONG).show()
+    override fun onResume() {
+        super.onResume()
+        sensorManager = getSystemService(Context.SENSOR_SERVICE) as SensorManager
+        sensorManager.getDefaultSensor(Sensor.TYPE_ROTATION_VECTOR)?.let {
+            sensorManager.registerListener(sensorListener, it, SensorManager.SENSOR_DELAY_GAME)
         }
-        cameraScreenLayout.visibility = View.GONE
-        viewerScreenLayout.visibility = View.VISIBLE
-        glSurfaceView?.onResume()
+        if (viewerPanel.visibility == View.VISIBLE) glView.onResume()
     }
 
-    private fun close3DModelViewer() {
-        glSurfaceView?.onPause()
-        viewerScreenLayout.visibility = View.GONE
-        cameraScreenLayout.visibility = View.VISIBLE
+    override fun onPause() {
+        super.onPause()
+        if (::sensorManager.isInitialized) sensorManager.unregisterListener(sensorListener)
+        glView.onPause()
     }
 
-    private fun loadLatestZ3DFromStorage(): ByteArray? {
-        return try {
-            val dir = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES), "ZAI_3D")
-            val latestFile = dir.listFiles { f -> f.name.endsWith(".z3d") }?.maxByOrNull { it.lastModified() }
-            latestFile?.readBytes()
-        } catch (e: Exception) {
-            null
-        }
+    override fun onDestroy() {
+        super.onDestroy()
+        analysisExec.shutdown()
+        processingExec.shutdown()
     }
 
-    private fun allPermissionsGranted() = arrayOf(
-        Manifest.permission.CAMERA,
-        Manifest.permission.RECORD_AUDIO
-    ).all {
-        ContextCompat.checkSelfPermission(baseContext, it) == PackageManager.PERMISSION_GRANTED
-    }
+    // ---------- अनुमति और कैमरा ----------
 
-    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
+    private fun hasCameraPermission(): Boolean =
+        ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
+
+    override fun onRequestPermissionsResult(
+        requestCode: Int,
+        permissions: Array<out String>,
+        grantResults: IntArray
+    ) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
-        if (requestCode == REQ_CODE && allPermissionsGranted()) {
+        if (requestCode == REQ_CAMERA &&
+            grantResults.isNotEmpty() &&
+            grantResults[0] == PackageManager.PERMISSION_GRANTED
+        ) {
             startCamera()
         } else {
-            Toast.makeText(this, "Camera & Audio permissions required!", Toast.LENGTH_LONG).show()
+            Toast.makeText(this, "कैमरा की अनुमति ज़रूरी है", Toast.LENGTH_LONG).show()
         }
     }
 
     private fun startCamera() {
-        val cameraProviderFuture = ProcessCameraProvider.getInstance(this)
-        cameraProviderFuture.addListener({
-            val cameraProvider: ProcessCameraProvider = cameraProviderFuture.get()
+        val future = ProcessCameraProvider.getInstance(this)
+        future.addListener({
+            val provider = future.get()
 
             val preview = Preview.Builder().build().also {
                 it.setSurfaceProvider(previewView.surfaceProvider)
             }
 
-            val recorder = Recorder.Builder()
-                .setQualitySelector(QualitySelector.from(Quality.HD))
-                .build()
-            videoCapture = VideoCapture.withOutput(recorder)
-
-            val imageAnalysis = ImageAnalysis.Builder()
+            val analysis = ImageAnalysis.Builder()
                 .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
                 .build()
 
-            imageAnalysis.setAnalyzer(cameraExecutor!!) { imageProxy ->
-                if (isRecording && isLocked) {
-                    extractLayer1RGBAndLayer2EpipolarDepth(imageProxy)
+            analysis.setAnalyzer(analysisExec) { image ->
+                try {
+                    if (scanning && locked) collector.offer(image, headingRad)
+                } catch (e: Exception) {
+                    e.printStackTrace()
+                } finally {
+                    image.close()
                 }
-                imageProxy.close()
             }
 
-            val cameraSelector = CameraSelector.DEFAULT_BACK_CAMERA
             try {
-                cameraProvider.unbindAll()
-                cameraProvider.bindToLifecycle(
-                    this,
-                    cameraSelector,
-                    preview,
-                    videoCapture,
-                    imageAnalysis
-                )
-            } catch (exc: Exception) {
-                exc.printStackTrace()
+                provider.unbindAll()
+                provider.bindToLifecycle(this, CameraSelector.DEFAULT_BACK_CAMERA, preview, analysis)
+            } catch (e: Exception) {
+                setStatus("कैमरा शुरू नहीं हो सका: ${e.message}", "#F87171")
             }
         }, ContextCompat.getMainExecutor(this))
     }
 
-    // ==================== LAYER 1 (RGB) + LAYER 2 (EPIPOLAR TRIANGULATION MATH) ====================
-    private fun extractLayer1RGBAndLayer2EpipolarDepth(image: ImageProxy) {
-        if (zaiFrameBufferList.size >= 90) return
-        val planes = image.planes
-        val yBuffer = planes[0].buffer
-        val uBuffer = planes[1].buffer
-        val vBuffer = planes[2].buffer
+    // ---------- लॉक ----------
 
-        val width = image.width
-        val height = image.height
-        val startX = (width - CROP_SIZE) / 2
-        val startY = (height - CROP_SIZE) / 2
-
-        val rgbPacket = ByteArray(CROP_SIZE * CROP_SIZE * 3)
-        val currentLuma = FloatArray(CROP_SIZE * CROP_SIZE)
-        val depthMap = FloatArray(CROP_SIZE * CROP_SIZE)
-
-        var rgbIdx = 0
-        var pixIdx = 0
-
-        for (y in startY until (startY + CROP_SIZE)) {
-            for (x in startX until (startX + CROP_SIZE)) {
-                val yPos = y * width + x
-                if (yPos < yBuffer.limit()) {
-                    val yVal = (yBuffer.get(yPos).toInt() and 0xFF)
-                    currentLuma[pixIdx] = yVal / 255.0f
-
-                    val uPos = (y / 2) * (width / 2) + (x / 2)
-                    val vPos = uPos
-                    val uVal = if (uPos < uBuffer.limit()) (uBuffer.get(uPos).toInt() and 0xFF) - 128 else 0
-                    val vVal = if (vPos < vBuffer.limit()) (vBuffer.get(vPos).toInt() and 0xFF) - 128 else 0
-
-                    val r = (yVal + 1.402f * vVal).coerceIn(0f, 255f).toInt().toByte()
-                    val g = (yVal - 0.344136f * uVal - 0.714136f * vVal).coerceIn(0f, 255f).toInt().toByte()
-                    val b = (yVal + 1.772f * uVal).coerceIn(0f, 255f).toInt().toByte()
-
-                    rgbPacket[rgbIdx++] = r
-                    rgbPacket[rgbIdx++] = g
-                    rgbPacket[rgbIdx++] = b
-                    pixIdx++
-                }
-            }
-        }
-
-        // Layer 2: Epipolar Disparity & Triangulation Z = (f * B) / (|x1 - x2| + offset)
-        val prevLuma = previousLumaGrid
-        for (row in 0 until CROP_SIZE) {
-            for (col in 0 until CROP_SIZE) {
-                val idx = row * CROP_SIZE + col
-                val curVal = currentLuma[idx]
-                var bestShift = 1.0f
-                if (prevLuma != null) {
-                    var minDiff = 999f
-                    for (shift in -3..3) {
-                        val searchCol = (col + shift).coerceIn(0, CROP_SIZE - 1)
-                        val diff = abs(curVal - prevLuma[row * CROP_SIZE + searchCol])
-                        if (diff < minDiff) {
-                            minDiff = diff
-                            bestShift = abs(shift).toFloat() + 1.0f
-                        }
-                    }
-                }
-                // Triangulated depth normalized between 0.25 and 0.85
-                val rawTriangulatedZ = (FOCAL_LENGTH * BASELINE_DIST) / (bestShift * 35.0f)
-                depthMap[idx] = (0.28f + rawTriangulatedZ.coerceIn(0.05f, 0.55f) * 0.6f + curVal * 0.2f)
-            }
-        }
-        previousLumaGrid = currentLuma
-
-        synchronized(zaiFrameBufferList) {
-            zaiFrameBufferList.add(ZAISliceFrame(rgbPacket, depthMap))
-        }
-    }
-
-    private fun toggleVideoCapture() {
-        if (!isLocked) {
-            Toast.makeText(this, "Please Long-Press to lock an object first!", Toast.LENGTH_LONG).show()
+    private fun toggleLock() {
+        if (scanning) {
+            Toast.makeText(this, "स्कैन के दौरान लॉक नहीं बदल सकते", Toast.LENGTH_SHORT).show()
             return
         }
-
-        val vidCapture = this.videoCapture ?: return
-
-        if (!isRecording) {
-            synchronized(zaiFrameBufferList) {
-                zaiFrameBufferList.clear()
-            }
-            previousLumaGrid = null
-            tempVideoFile = File(cacheDir, "ZAI_RAW_${System.currentTimeMillis()}.mp4")
-            val fileOutputOptions = FileOutputOptions.Builder(tempVideoFile!!).build()
-
-            if (ActivityCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
-                return
-            }
-
-            activeRecording = vidCapture.output
-                .prepareRecording(this, fileOutputOptions)
-                .withAudioEnabled()
-                .start(ContextCompat.getMainExecutor(this)) { recordEvent ->
-                    when (recordEvent) {
-                        is VideoRecordEvent.Start -> {
-                            isRecording = true
-                            captureBtn.text = "⏹️ Stop & Reconstruct 3D Mesh"
-                            captureBtn.setBackgroundColor(Color.parseColor("#EF4444"))
-                            statusTv.text = "🔴 Recording & Computing Epipolar 3D Depth..."
-                            statusTv.setTextColor(Color.parseColor("#F87171"))
-                        }
-                        is VideoRecordEvent.Finalize -> {
-                            isRecording = false
-                            if (!recordEvent.hasError()) {
-                                processAllLayersAndSave()
-                            } else {
-                                tempVideoFile?.delete()
-                                statusTv.text = "Error in video capture: ${recordEvent.error}"
-                                resetCaptureButton()
-                            }
-                        }
-                    }
-                }
+        locked = !locked
+        val stroke = if (locked) "#10B981" else "#38BDF8"
+        (lockBox.background as GradientDrawable).setStroke(8, Color.parseColor(stroke))
+        if (locked) {
+            setStatus("🔒 Object लॉक है। अब 360° स्कैन शुरू करें", "#34D399")
         } else {
-            activeRecording?.stop()
-            activeRecording = null
+            setStatus("अनलॉक। लॉक करने के लिए देर तक दबाएँ", "#38BDF8")
         }
     }
 
-    // ==================== LAYER 3 (MESH SMOOTHING) + LAYER 4 (SHAREABLE 3D PACKAGE) ====================
-    private fun processAllLayersAndSave() {
-        captureBtn.isEnabled = false
-        captureBtn.text = "🤖 ZAI Mesh & Surface Reconstruction..."
-        captureBtn.setBackgroundColor(Color.parseColor("#F59E0B"))
-        statusTv.text = "ZAI Engine: Running Poisson Surface Smoothing & Generating Shareable 3D..."
+    // ---------- स्कैन ----------
 
-        cameraExecutor?.execute {
+    private fun toggleScan() {
+        if (!scanning) startScan() else stopScan()
+    }
+
+    private fun startScan() {
+        if (!locked) {
+            Toast.makeText(this, "पहले object को लॉक करें", Toast.LENGTH_SHORT).show()
+            return
+        }
+        collector.reset()
+        scanning = true
+        progressBar.progress = 0
+        scanBtn.text = "⏹ रोकें और 3D मॉडल बनाएँ"
+        scanBtn.setBackgroundColor(Color.parseColor("#EF4444"))
+        statusTv.post(ticker)
+    }
+
+    private fun stopScan() {
+        scanning = false
+        statusTv.removeCallbacks(ticker)
+        val frames = collector.drain()
+
+        scanBtn.isEnabled = false
+        scanBtn.text = "🤖 मॉडल बन रहा है..."
+        scanBtn.setBackgroundColor(Color.parseColor("#F59E0B"))
+
+        processingExec.execute {
             try {
-                val videoFile = tempVideoFile
-                if (videoFile == null || !videoFile.exists()) {
+                if (frames.size < 4) {
                     runOnUiThread {
-                        statusTv.text = "Error: Raw video missing."
-                        resetCaptureButton()
+                        setStatus("सिर्फ ${frames.size} फ़्रेम मिले। धीरे और ज़्यादा घुमाएँ।", "#F87171")
+                        resetScanUi()
                     }
                     return@execute
                 }
 
-                val retriever = MediaMetadataRetriever()
-                retriever.setDataSource(videoFile.absolutePath)
-                val keyFrameBitmap = retriever.getFrameAtTime(500_000L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
-                retriever.release()
+                runOnUiThread { setStatus("ZAI गणित: ${frames.size} फ़्रेम पर मैचिंग शुरू...", "#F59E0B") }
 
-                val geometryStream = ByteArrayOutputStream()
-                val magicHeader = "ZAIMESH5".toByteArray(Charsets.UTF_8) // 8 bytes header
-                geometryStream.write(magicHeader)
-
-                val sliceCount: Int
-                val webPointsJs = StringBuilder()
-
-                synchronized(zaiFrameBufferList) {
-                    sliceCount = zaiFrameBufferList.size
-                    geometryStream.write(
-                        ByteBuffer.allocate(4).order(ByteOrder.BIG_ENDIAN).putInt(sliceCount).array()
-                    )
-
-                    for (i in 0 until sliceCount) {
-                        val slice = zaiFrameBufferList[i]
-                        // Layer 3: Laplacian / Poisson Spatial Depth Smoothing (3x3 kernel)
-                        val smoothedDepth = applyLaplacianSurfaceSmoothing(slice.depthMap, CROP_SIZE, CROP_SIZE)
-
-                        val theta = (2.0 * Math.PI * i) / sliceCount.coerceAtLeast(1)
-                        val cosT = cos(theta).toFloat()
-                        val sinT = sin(theta).toFloat()
-
-                        val projX = (cosT * 120).toInt().toByte()
-                        val projZ = (sinT * 120).toInt().toByte()
-                        var xorParity: Byte = 0
-                        for (b in slice.rgbBytes) {
-                            xorParity = (xorParity.toInt() xor b.toInt()).toByte()
-                        }
-
-                        geometryStream.write(byteArrayOf(projX, projZ, xorParity))
-                        geometryStream.write(slice.rgbBytes)
-
-                        // Write smoothed depth bytes (quantized 0-255)
-                        val depthBytes = ByteArray(CROP_SIZE * CROP_SIZE)
-                        for (p in smoothedDepth.indices) {
-                            depthBytes[p] = (smoothedDepth[p] * 255f).toInt().coerceIn(0, 255).toByte()
-                        }
-                        geometryStream.write(depthBytes)
-
-                        // Build compact 3D point cloud data for Layer 4 Shareable HTML Viewer
-                        if (i % 2 == 0) {
-                            for (r in 0 until CROP_SIZE step 4) {
-                                val yNorm = ((r / (CROP_SIZE - 1f)) - 0.5f) * 1.2f
-                                for (c in 0 until CROP_SIZE step 4) {
-                                    val idx = r * CROP_SIZE + c
-                                    val xLoc = ((c / (CROP_SIZE - 1f)) - 0.5f) * 0.8f
-                                    val dZ = smoothedDepth[idx]
-                                    val wx = xLoc * cosT + dZ * sinT
-                                    val wz = -xLoc * sinT + dZ * cosT
-                                    val red = slice.rgbBytes[idx * 3].toInt() and 0xFF
-                                    val grn = slice.rgbBytes[idx * 3 + 1].toInt() and 0xFF
-                                    val blu = slice.rgbBytes[idx * 3 + 2].toInt() and 0xFF
-                                    webPointsJs.append(
-                                        String.format("[%.2f,%.2f,%.2f,%d,%d,%d],", wx, -yNorm, wz, red, grn, blu)
-                                    )
-                                }
-                            }
-                        }
+                val res = Reconstructor.run(frames) { p ->
+                    runOnUiThread {
+                        progressBar.progress = p
+                        setStatus("ZAI गणित चल रहा है: $p%", "#F59E0B")
                     }
-                    zaiFrameBufferList.clear()
                 }
 
-                val z3dBinaryPayload = geometryStream.toByteArray()
-                latestZ3DData = z3dBinaryPayload
-                val timestamp = System.currentTimeMillis()
-
-                // Save .z3d solid mesh file
-                saveBinaryToGalleryStorage("ZAI_3D_MESH_$timestamp.z3d", "application/octet-stream", z3dBinaryPayload)
-
-                // Save Gallery PNG photo with embedded 3D payload
-                if (keyFrameBitmap != null) {
-                    val pngStream = ByteArrayOutputStream()
-                    keyFrameBitmap.compress(Bitmap.CompressFormat.PNG, 100, pngStream)
-                    pngStream.write(z3dBinaryPayload)
-                    saveBinaryToGalleryStorage("ZAI_3D_PHOTO_$timestamp.png", "image/png", pngStream.toByteArray())
-                    keyFrameBitmap.recycle()
+                if (res.mesh.vCount == 0) {
+                    runOnUiThread {
+                        setStatus(
+                            "भरोसेमंद पॉइंट नहीं मिले। Texture वाली वस्तु, अच्छी रोशनी और धीमा घुमाव रखें।",
+                            "#F87171"
+                        )
+                        resetScanUi()
+                    }
+                    return@execute
                 }
 
-                // Layer 4: Generate Standalone Interactive 3D HTML Viewer File for Universal Sharing
-                val htmlContent = buildShareable3DHtmlViewer(webPointsJs.toString())
-                latestShareableUri = saveShareableHtmlFile("ZAI_3D_VIEWER_$timestamp.html", htmlContent.toByteArray(Charsets.UTF_8))
-
-                // Delete heavy raw video
-                val deleted = videoFile.delete()
+                val ts = System.currentTimeMillis()
+                val dir = scanDir()
+                val zFile = File(dir, "scan_$ts.zai3d")
+                val plyFile = File(dir, "scan_$ts.ply")
+                res.mesh.saveZai3d(zFile)
+                res.mesh.savePly(plyFile)
 
                 runOnUiThread {
-                    statusTv.text = "✅ All 4 Layers Done (${z3dBinaryPayload.size / 1024} KB) | Raw Video Deleted: $deleted"
-                    statusTv.setTextColor(Color.parseColor("#34D399"))
-                    Toast.makeText(this, "3D Mesh Saved & Ready to Share!", Toast.LENGTH_LONG).show()
-                    resetCaptureButton()
+                    progressBar.progress = 100
+                    setStatus("✅ सफल: ${res.mesh.vCount} पॉइंट, ${res.mesh.tCount} त्रिकोण", "#34D399")
+                    resetScanUi()
+                    AlertDialog.Builder(this)
+                        .setTitle("सफल")
+                        .setMessage(
+                            "3D मॉडल सेव हो गया।\n\n" +
+                                "पॉइंट: ${res.mesh.vCount}\n" +
+                                "त्रिकोण: ${res.mesh.tCount}\n" +
+                                "फ़्रेम-जोड़े: ${res.pairs}, मैच: ${res.matches}, रद्द: ${res.rejected}\n\n" +
+                                "PLY फ़ाइल: ${plyFile.absolutePath}"
+                        )
+                        .setPositiveButton("ओके") { d, _ -> d.dismiss() }
+                        .show()
                 }
             } catch (e: Exception) {
                 e.printStackTrace()
-                tempVideoFile?.delete()
                 runOnUiThread {
-                    statusTv.text = "ZAI Processing Failed: ${e.message}"
-                    resetCaptureButton()
+                    setStatus("प्रोसेसिंग विफल: ${e.message}", "#F87171")
+                    resetScanUi()
                 }
             }
         }
     }
 
-    // Layer 3 Algebra: 3x3 Spatial Surface Smoothing Filter
-    private fun applyLaplacianSurfaceSmoothing(depth: FloatArray, w: Int, h: Int): FloatArray {
-        val out = FloatArray(depth.size)
-        for (y in 0 until h) {
-            for (x in 0 until w) {
-                var sum = 0f
-                var count = 0
-                for (dy in -1..1) {
-                    for (dx in -1..1) {
-                        val nx = x + dx
-                        val ny = y + dy
-                        if (nx in 0 until w && ny in 0 until h) {
-                            sum += depth[ny * w + nx]
-                            count++
-                        }
-                    }
-                }
-                out[y * w + x] = sum / count.coerceAtLeast(1)
-            }
-        }
-        return out
+    private fun resetScanUi() {
+        scanBtn.isEnabled = true
+        scanBtn.text = "🔴 360° 3D स्कैन शुरू करें"
+        scanBtn.setBackgroundColor(Color.parseColor("#10B981"))
     }
 
-    // Layer 4: Self-contained 360° Interactive WebGL/Canvas 3D Viewer for WhatsApp/Net Sharing
-    private fun buildShareable3DHtmlViewer(pointsArrayJs: String): String {
-        return """
-<!DOCTYPE html>
-<html>
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1,user-scalable=no">
-<title>ZAI 3D Camera Capture</title>
-<style>
-  body{margin:0;background:#020617;color:#38bdf8;font-family:sans-serif;overflow:hidden;text-align:center}
-  #bar{position:fixed;top:12px;width:100%;font-size:14px;font-weight:bold;pointer-events:none}
-  canvas{width:100vw;height:100vh;display:block}
-</style>
-</head>
-<body>
-<div id="bar">🤖 Captured with ZAI 3D Camera • Drag to Rotate 360°</div>
-<canvas id="c"></canvas>
-<script>
-const pts=[$pointsArrayJs];
-const c=document.getElementById('c'),ctx=c.getContext('2d');
-let w,h,ax=0.2,ay=0.5,drag=false,lx=0,ly=0;
-function resize(){w=c.width=innerWidth;h=c.height=innerHeight}
-onresize=resize;resize();
-c.onpointerdown=e=>{drag=true;lx=e.clientX;ly=e.clientY};
-c.onpointerup=()=>drag=false;
-c.onpointermove=e=>{if(!drag)return;ay+=(e.clientX-lx)*0.01;ax+=(e.clientY-ly)*0.01;lx=e.clientX;ly=e.clientY};
-function draw(){
-  ctx.fillStyle='#020617';ctx.fillRect(0,0,w,h);
-  if(!drag)ay+=0.008;
-  const cx=Math.cos(ax),sx=Math.sin(ax),cy=Math.cos(ay),sy=Math.sin(ay);
-  const scale=Math.min(w,h)*0.55;
-  const proj=[];
-  for(let i=0;i<pts.length;i++){
-    const p=pts[i];
-    let x1=p[0]*cy-p[2]*sy, z1=p[0]*sy+p[2]*cy;
-    let y2=p[1]*cx-z1*sx, z2=p[1]*sx+z1*cx;
-    const f=2.5/(2.5+z2);
-    proj.push({x:w/2+x1*scale*f,y:h/2+y2*scale*f,z:z2,r:p[3],g:p[4],b:p[5],s:Math.max(2,4*f)});
-  }
-  proj.sort((a,b)=>b.z-a.z);
-  for(let i=0;i<proj.length;i++){
-    const p=proj[i];
-    ctx.fillStyle='rgb('+p.r+','+p.g+','+p.b+')';
-    ctx.fillRect(p.x,p.y,p.s,p.s);
-  }
-  requestAnimationFrame(draw);
-}
-draw();
-</script>
-</body>
-</html>
-        """.trimIndent()
-    }
+    // ---------- व्यूअर ----------
 
-    private fun share3DInteractiveModel() {
-        val uri = latestShareableUri
-        if (uri == null) {
-            Toast.makeText(this, "Please capture a 3D object first before sharing!", Toast.LENGTH_LONG).show()
+    private fun openViewer() {
+        val file = latestScanFile()
+        val data = file?.let { MeshData.loadZai3d(it) }
+        if (file == null || data == null) {
+            Toast.makeText(this, "पहले कोई 3D स्कैन बनाएँ", Toast.LENGTH_LONG).show()
             return
         }
-        val shareIntent = Intent(Intent.ACTION_SEND).apply {
-            type = "text/html"
-            putExtra(Intent.EXTRA_STREAM, uri)
-            putExtra(Intent.EXTRA_SUBJECT, "ZAI 3D Camera Interactive Photo")
-            putExtra(Intent.EXTRA_TEXT, "Captured with ZAI 3D Camera! Open this file in any browser to rotate in 360°.")
-            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-        }
-        startActivity(Intent.createChooser(shareIntent, "Share ZAI 3D Interactive Photo"))
+        glView.showMesh(data)
+        viewerInfoTv.text = "🧊 ${data.vCount} पॉइंट, ${data.tCount} त्रिकोण"
+        cameraPanel.visibility = View.GONE
+        viewerPanel.visibility = View.VISIBLE
+        glView.onResume()
     }
 
-    private fun saveShareableHtmlFile(fileName: String, data: ByteArray): Uri? {
-        return try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                val values = ContentValues().apply {
-                    put(MediaStore.MediaColumns.DISPLAY_NAME, fileName)
-                    put(MediaStore.MediaColumns.MIME_TYPE, "text/html")
-                    put(MediaStore.MediaColumns.RELATIVE_PATH, "${Environment.DIRECTORY_DOWNLOADS}/ZAI_3D_Share")
-                }
-                val uri = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
-                if (uri != null) {
-                    contentResolver.openOutputStream(uri)?.use { it.write(data) }
-                }
-                uri
-            } else {
-                val dir = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "ZAI_3D_Share")
-                if (!dir.exists()) dir.mkdirs()
-                val file = File(dir, fileName)
-                FileOutputStream(file).use { it.write(data) }
-                Uri.fromFile(file)
-            }
-        } catch (e: Exception) {
-            e.printStackTrace()
-            null
-        }
+    private fun closeViewer() {
+        glView.onPause()
+        viewerPanel.visibility = View.GONE
+        cameraPanel.visibility = View.VISIBLE
     }
 
-    private fun saveBinaryToGalleryStorage(fileName: String, mimeType: String, data: ByteArray) {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            val values = ContentValues().apply {
-                put(MediaStore.MediaColumns.DISPLAY_NAME, fileName)
-                put(MediaStore.MediaColumns.MIME_TYPE, mimeType)
-                put(MediaStore.MediaColumns.RELATIVE_PATH, "${Environment.DIRECTORY_PICTURES}/ZAI_3D")
-                put(MediaStore.MediaColumns.IS_PENDING, 1)
-            }
-            val collection = if (mimeType.startsWith("image/")) {
-                MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
-            } else {
-                MediaStore.Files.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
-            }
-            val uri = contentResolver.insert(collection, values)
-            if (uri != null) {
-                contentResolver.openOutputStream(uri)?.use { out ->
-                    out.write(data)
-                }
-                values.clear()
-                values.put(MediaStore.MediaColumns.IS_PENDING, 0)
-                contentResolver.update(uri, values, null, null)
-            }
-        } else {
-            val dir = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES), "ZAI_3D")
-            if (!dir.exists()) dir.mkdirs()
-            val outFile = File(dir, fileName)
-            FileOutputStream(outFile).use { out ->
-                out.write(data)
-            }
-        }
+    private fun toggleMode() {
+        solidMode = !solidMode
+        modeBtn.text = if (solidMode) "🔷 Solid" else "✨ Points"
+        glView.setSolid(solidMode)
     }
 
-    private fun resetCaptureButton() {
-        captureBtn.isEnabled = true
-        captureBtn.text = "🔴 Start 360° ZAI 3D Capture"
-        captureBtn.setBackgroundColor(Color.parseColor("#10B981"))
-    }
+    private fun scanDir(): File =
+        File(getExternalFilesDir(null) ?: filesDir, "ZAI_3D").apply { mkdirs() }
 
-    override fun onDestroy() {
-        super.onDestroy()
-        activeRecording?.stop()
-        tempVideoFile?.delete()
-        cameraExecutor?.shutdown()
+    private fun latestScanFile(): File? =
+        scanDir().listFiles { f -> f.name.endsWith(".zai3d") }?.maxByOrNull { it.lastModified() }
+
+    private fun setStatus(msg: String, colorHex: String) {
+        statusTv.text = msg
+        statusTv.setTextColor(Color.parseColor(colorHex))
     }
 }
-
