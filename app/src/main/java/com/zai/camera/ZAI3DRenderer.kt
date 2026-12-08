@@ -25,11 +25,13 @@ class ZAI3DGLSurfaceView(context: Context) : GLSurfaceView(context) {
         renderMode = RENDERMODE_WHEN_DIRTY
     }
 
-    fun loadZ3DModel(z3dBytes: ByteArray) {
+    fun loadZ3DModel(z3dBytes: ByteArray): Int {
+        var loadedVertices = 0
         queueEvent {
-            renderer.buildRGBPointCloudFromZ3D(z3dBytes)
+            loadedVertices = renderer.buildMeshFromZ3D(z3dBytes)
             requestRender()
         }
+        return loadedVertices
     }
 
     override fun onTouchEvent(e: MotionEvent): Boolean {
@@ -39,8 +41,8 @@ class ZAI3DGLSurfaceView(context: Context) : GLSurfaceView(context) {
             MotionEvent.ACTION_MOVE -> {
                 val dx = x - previousX
                 val dy = y - previousY
-                renderer.angleY += dx * 0.45f
-                renderer.angleX += dy * 0.45f
+                renderer.angleY += dx * 0.5f
+                renderer.angleX += dy * 0.5f
                 requestRender()
             }
         }
@@ -51,34 +53,34 @@ class ZAI3DGLSurfaceView(context: Context) : GLSurfaceView(context) {
 }
 
 class ZAI3DRenderer : GLSurfaceView.Renderer {
-    @Volatile var angleX = 15f
-    @Volatile var angleY = 30f
+    @Volatile var angleX = 18f
+    @Volatile var angleY = 35f
 
-    private val vPMatrix = FloatArray(16)
+    private val mvpMatrix = FloatArray(16)
     private val projectionMatrix = FloatArray(16)
     private val viewMatrix = FloatArray(16)
+    private val modelMatrix = FloatArray(16)
     private val rotationMatrixX = FloatArray(16)
     private val rotationMatrixY = FloatArray(16)
-    private val modelMatrix = FloatArray(16)
 
     private var program = 0
     private var vertexBuffer: FloatBuffer? = null
     private var colorBuffer: FloatBuffer? = null
     private var vertexCount = 0
 
-    private val vertexShaderCode = """
+    private val vs = """
         uniform mat4 uMVPMatrix;
         attribute vec4 vPosition;
         attribute vec4 vColor;
         varying vec4 fColor;
         void main() {
             gl_Position = uMVPMatrix * vPosition;
-            gl_PointSize = 6.0;
+            gl_PointSize = 5.0;
             fColor = vColor;
         }
     """.trimIndent()
 
-    private val fragmentShaderCode = """
+    private val fs = """
         precision mediump float;
         varying vec4 fColor;
         void main() {
@@ -87,69 +89,85 @@ class ZAI3DRenderer : GLSurfaceView.Renderer {
     """.trimIndent()
 
     init {
-        buildDefaultRGBMesh()
+        buildDefaultDemoMesh()
     }
 
-    private fun buildDefaultRGBMesh() {
+    private fun buildDefaultDemoMesh() {
         val pts = ArrayList<Float>()
         val cols = ArrayList<Float>()
-        val rings = 30
-        val steps = 30
+        val rings = 24
+        val steps = 24
         for (i in 0 until rings) {
             val theta = (2.0 * Math.PI * i) / rings
             for (j in 0 until steps) {
                 val phi = (Math.PI * j) / steps - (Math.PI / 2.0)
-                val r = 0.6f + 0.1f * sin(3.0 * theta).toFloat()
+                val r = 0.65f + 0.08f * sin(6.0 * phi).toFloat()
                 val x = r * cos(phi).toFloat() * cos(theta).toFloat()
                 val y = r * sin(phi).toFloat()
                 val z = r * cos(phi).toFloat() * sin(theta).toFloat()
                 pts.add(x); pts.add(y); pts.add(z)
-                cols.add(0.2f + 0.6f * (i.toFloat() / rings))
-                cols.add(0.6f + 0.4f * (j.toFloat() / steps))
-                cols.add(0.9f)
+                cols.add(0.25f + 0.7f * (i.toFloat() / rings))
+                cols.add(0.75f)
+                cols.add(0.95f)
                 cols.add(1.0f)
             }
         }
-        uploadBuffers(pts, cols)
+        updateBuffers(pts, cols)
     }
 
-    fun buildRGBPointCloudFromZ3D(data: ByteArray) {
-        if (data.size < 16) return
-        val sliceCount = ((data[8].toInt() and 0xFF) shl 24) or
-                ((data[9].toInt() and 0xFF) shl 16) or
-                ((data[10].toInt() and 0xFF) shl 8) or
-                (data[11].toInt() and 0xFF)
+    /**
+     * Format ZAIMESH7:
+     * Bytes 0..7   : "ZAIMESH7" (8 bytes)
+     * Bytes 8..11  : sliceCount (Big-Endian Int, 4 bytes)
+     * Bytes 12..15 : cropSize (Big-Endian Int, 4 bytes)
+     * Per slice from offset 16:
+     *   - 3 bytes: projX, projZ, xorParity
+     *   - cropSize * cropSize * 3 bytes: RGB
+     *   - cropSize * cropSize bytes: Smoothed Depth (0..255)
+     */
+    fun buildMeshFromZ3D(data: ByteArray): Int {
+        if (data.size < 20) return 0
+        val header = String(data, 0, 8, Charsets.UTF_8)
+        if (header != "ZAIMESH7") return 0
 
-        if (sliceCount <= 0) return
-        val cropSize = 48
-        val sliceByteLen = cropSize * cropSize * 3
-        val recordStride = 3 + sliceByteLen + (cropSize * cropSize)
-        var offset = 12
+        val sliceCount = ByteBuffer.wrap(data, 8, 4).order(ByteOrder.BIG_ENDIAN).getInt()
+        val cropSize = ByteBuffer.wrap(data, 12, 4).order(ByteOrder.BIG_ENDIAN).getInt()
+        if (sliceCount <= 0 || cropSize <= 0) return 0
+
+        val rgbLen = cropSize * cropSize * 3
+        val depthLen = cropSize * cropSize
+        val recordStride = 3 + rgbLen + depthLen
+        var offset = 16
 
         val pts = ArrayList<Float>()
         val cols = ArrayList<Float>()
 
         for (s in 0 until sliceCount) {
             if (offset + recordStride > data.size) break
-            val theta = (2.0 * Math.PI * s) / sliceCount
+            val theta = (2.0 * Math.PI * s) / sliceCount.coerceAtLeast(1)
             val cosT = cos(theta).toFloat()
             val sinT = sin(theta).toFloat()
-            val sliceStart = offset + 3
+
+            val rgbStart = offset + 3
+            val depthStart = rgbStart + rgbLen
 
             for (row in 0 until cropSize step 2) {
-                val yNorm = ((row / (cropSize - 1).toFloat()) - 0.5f) * 1.2f
+                val yNorm = ((row / (cropSize - 1).toFloat()) - 0.5f) * 1.3f
                 for (col in 0 until cropSize step 2) {
-                    val pixelIdx = sliceStart + (row * cropSize + col) * 3
-                    if (pixelIdx + 2 >= data.size) break
-                    val red = (data[pixelIdx].toInt() and 0xFF) / 255.0f
-                    val green = (data[pixelIdx + 1].toInt() and 0xFF) / 255.0f
-                    val blue = (data[pixelIdx + 2].toInt() and 0xFF) / 255.0f
+                    val pixIdx = row * cropSize + col
+                    val rgbIdx = rgbStart + pixIdx * 3
+                    if (rgbIdx + 2 >= data.size || depthStart + pixIdx >= data.size) break
 
-                    val xLocal = ((col / (cropSize - 1).toFloat()) - 0.5f) * 0.8f
-                    val depthZ = 0.3f + red * 0.4f
+                    val depthVal = (data[depthStart + pixIdx].toInt() and 0xFF) / 255.0f
+                    val red = (data[rgbIdx].toInt() and 0xFF) / 255.0f
+                    val green = (data[rgbIdx + 1].toInt() and 0xFF) / 255.0f
+                    val blue = (data[rgbIdx + 2].toInt() and 0xFF) / 255.0f
 
-                    val worldX = xLocal * cosT + depthZ * sinT
-                    val worldZ = -xLocal * sinT + depthZ * cosT
+                    val xLocal = ((col / (cropSize - 1).toFloat()) - 0.5f) * 1.0f
+                    val radialZ = 0.25f + depthVal * 0.65f
+
+                    val worldX = xLocal * cosT + radialZ * sinT
+                    val worldZ = -xLocal * sinT + radialZ * cosT
 
                     pts.add(worldX)
                     pts.add(-yNorm)
@@ -165,46 +183,53 @@ class ZAI3DRenderer : GLSurfaceView.Renderer {
         }
 
         if (pts.isNotEmpty()) {
-            uploadBuffers(pts, cols)
+            updateBuffers(pts, cols)
         }
+        return pts.size / 3
     }
 
-    private fun uploadBuffers(pts: List<Float>, cols: List<Float>) {
+    private fun updateBuffers(pts: List<Float>, cols: List<Float>) {
         vertexCount = pts.size / 3
-        vertexBuffer = ByteBuffer.allocateDirect(pts.size * 4).order(ByteOrder.nativeOrder()).asFloatBuffer().apply {
-            put(pts.toFloatArray())
-            position(0)
-        }
-        colorBuffer = ByteBuffer.allocateDirect(cols.size * 4).order(ByteOrder.nativeOrder()).asFloatBuffer().apply {
-            put(cols.toFloatArray())
-            position(0)
-        }
+        vertexBuffer = ByteBuffer.allocateDirect(pts.size * 4)
+            .order(ByteOrder.nativeOrder())
+            .asFloatBuffer()
+            .apply {
+                put(pts.toFloatArray())
+                position(0)
+            }
+        colorBuffer = ByteBuffer.allocateDirect(cols.size * 4)
+            .order(ByteOrder.nativeOrder())
+            .asFloatBuffer()
+            .apply {
+                put(cols.toFloatArray())
+                position(0)
+            }
     }
 
-    override fun onSurfaceCreated(unused: GL10?, config: EGLConfig?) {
-        GLES20.glClearColor(0.01f, 0.02f, 0.09f, 1.0f)
+    override fun onSurfaceCreated(g: GL10?, c: EGLConfig?) {
+        GLES20.glClearColor(0.02f, 0.04f, 0.12f, 1.0f)
         GLES20.glEnable(GLES20.GL_DEPTH_TEST)
-        val vShader = loadShader(GLES20.GL_VERTEX_SHADER, vertexShaderCode)
-        val fShader = loadShader(GLES20.GL_FRAGMENT_SHADER, fragmentShaderCode)
+        val v = loadShader(GLES20.GL_VERTEX_SHADER, vs)
+        val f = loadShader(GLES20.GL_FRAGMENT_SHADER, fs)
         program = GLES20.glCreateProgram().also {
-            GLES20.glAttachShader(it, vShader)
-            GLES20.glAttachShader(it, fShader)
+            GLES20.glAttachShader(it, v)
+            GLES20.glAttachShader(it, f)
             GLES20.glLinkProgram(it)
         }
     }
 
-    override fun onSurfaceChanged(unused: GL10?, width: Int, height: Int) {
-        GLES20.glViewport(0, 0, width, height)
-        val ratio = width.toFloat() / height.coerceAtLeast(1).toFloat()
-        Matrix.frustumM(projectionMatrix, 0, -ratio, ratio, -1f, 1f, 1.5f, 10f)
+    override fun onSurfaceChanged(g: GL10?, w: Int, h: Int) {
+        GLES20.glViewport(0, 0, w, h)
+        val ratio = w.toFloat() / h.coerceAtLeast(1).toFloat()
+        Matrix.frustumM(projectionMatrix, 0, -ratio, ratio, -1f, 1f, 1.5f, 12f)
     }
 
-    override fun onDrawFrame(unused: GL10?) {
+    override fun onDrawFrame(g: GL10?) {
         GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT or GLES20.GL_DEPTH_BUFFER_BIT)
         val vb = vertexBuffer ?: return
         val cb = colorBuffer ?: return
 
-        Matrix.setLookAtM(viewMatrix, 0, 0f, 0f, 2.6f, 0f, 0f, 0f, 0f, 1f, 0f)
+        Matrix.setLookAtM(viewMatrix, 0, 0f, 0f, 3.2f, 0f, 0f, 0f, 0f, 1.0f, 0f)
         Matrix.setIdentityM(modelMatrix, 0)
         Matrix.rotateM(rotationMatrixX, 0, angleX, 1f, 0f, 0f)
         Matrix.rotateM(rotationMatrixY, 0, angleY, 0f, 1f, 0f)
@@ -212,31 +237,30 @@ class ZAI3DRenderer : GLSurfaceView.Renderer {
 
         val mvMatrix = FloatArray(16)
         Matrix.multiplyMM(mvMatrix, 0, viewMatrix, 0, modelMatrix, 0)
-        Matrix.multiplyMM(vPMatrix, 0, projectionMatrix, 0, mvMatrix, 0)
+        Matrix.multiplyMM(mvpMatrix, 0, projectionMatrix, 0, mvMatrix, 0)
 
         GLES20.glUseProgram(program)
-        val posHandle = GLES20.glGetAttribLocation(program, "vPosition")
-        val colHandle = GLES20.glGetAttribLocation(program, "vColor")
-        val mvpHandle = GLES20.glGetUniformLocation(program, "uMVPMatrix")
+        val ph = GLES20.glGetAttribLocation(program, "vPosition")
+        val ch = GLES20.glGetAttribLocation(program, "vColor")
+        val mh = GLES20.glGetUniformLocation(program, "uMVPMatrix")
 
-        GLES20.glEnableVertexAttribArray(posHandle)
-        GLES20.glVertexAttribPointer(posHandle, 3, GLES20.GL_FLOAT, false, 12, vb)
+        GLES20.glEnableVertexAttribArray(ph)
+        GLES20.glVertexAttribPointer(ph, 3, GLES20.GL_FLOAT, false, 12, vb)
 
-        GLES20.glEnableVertexAttribArray(colHandle)
-        GLES20.glVertexAttribPointer(colHandle, 4, GLES20.GL_FLOAT, false, 16, cb)
+        GLES20.glEnableVertexAttribArray(ch)
+        GLES20.glVertexAttribPointer(ch, 4, GLES20.GL_FLOAT, false, 16, cb)
 
-        GLES20.glUniformMatrix4fv(mvpHandle, 1, false, vPMatrix, 0)
+        GLES20.glUniformMatrix4fv(mh, 1, false, mvpMatrix, 0)
         GLES20.glDrawArrays(GLES20.GL_POINTS, 0, vertexCount)
 
-        GLES20.glDisableVertexAttribArray(posHandle)
-        GLES20.glDisableVertexAttribArray(colHandle)
+        GLES20.glDisableVertexAttribArray(ph)
+        GLES20.glDisableVertexAttribArray(ch)
     }
 
-    private fun loadShader(type: Int, shaderCode: String): Int {
-        return GLES20.glCreateShader(type).also { shader ->
-            GLES20.glShaderSource(shader, shaderCode)
-            GLES20.glCompileShader(shader)
+    private fun loadShader(type: Int, code: String): Int {
+        return GLES20.glCreateShader(type).also { s ->
+            GLES20.glShaderSource(s, code)
+            GLES20.glCompileShader(s)
         }
     }
 }
-
